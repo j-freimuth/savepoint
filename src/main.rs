@@ -5,6 +5,7 @@ use std::env::args;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
+use std::process::ExitStatus;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
@@ -21,23 +22,35 @@ use crate::eyre::eyre;
 
 static ERRFILE: &str = ".checkpoint.error";
 
+const GIT_BRANCH_SUFFIX: &str = "__savepoint";
+
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
-struct Cli {
-    /// Filename extension to watch (eg rs, js, py, java)
-    #[arg(short, long, value_name = "filetype")]
-    filetype: String,
-    /// Command to run (use after -- if your shell requires it)
-    command: Vec<String>,
-    /// Don't run git commit when tests pass
-    #[arg(short, long)]
-    dryrun: bool,
-    /// Clear screen between runs
-    #[arg(short, long)]
-    clear: bool,
-    /// Don't display test output
-    #[arg(short, long)]
-    quiet: bool,
+enum Cli {
+    /// Watch the application for changes, run tests, and saves in temporary
+    /// commits
+    Watch {
+        /// Filename extension to watch (eg rs, js, py, java)
+        #[arg(short, long, value_name = "filetype")]
+        filetype: String,
+        /// Command to run (use after -- if your shell requires it)
+        command: Vec<String>,
+        /// Don't run git commit when tests pass
+        #[arg(short, long)]
+        dryrun: bool,
+        /// Clear screen between runs
+        #[arg(short, long)]
+        clear: bool,
+        /// Don't display test output
+        #[arg(short, long)]
+        quiet: bool,
+    },
+    /// Add changes from the temporary commit to the base branch
+    Complete {
+        /// Do not delete the temporary branch
+        #[arg(short, long, default_value_t = false)]
+        no_delete: bool,
+    },
 }
 
 /// State diagram:
@@ -104,7 +117,7 @@ impl<'a> SavePoint<'a> {
 
     /// fixed all errors, git commit
     fn pass(self, dryrun: bool) -> Result<Self> {
-        commit("SAVEPOINT REACHED!", dryrun)?;
+        commit("savepoint: SAVEPOINT REACHED!", dryrun)?;
         rm_errfile()?;
         Ok(Self {
             state: Passing,
@@ -147,20 +160,32 @@ fn cmdr(program: &str, args: &[String], quiet: bool) -> Result<Output, Error> {
 #[allow(clippy::panic_in_result_fn)]
 #[allow(clippy::panic)]
 fn main() -> Result<()> {
-    // INFO: Setup
     color_eyre::install()?;
     let cli = Cli::parse();
-    let dryrun = cli.dryrun;
-    let quiet = cli.quiet;
-    let extension = cli.filetype;
-    let program = cli
-        .command
+    match cli {
+        Cli::Watch {
+            filetype,
+            command,
+            dryrun,
+            clear,
+            quiet,
+        } => watch(&filetype, &command, dryrun, clear, quiet),
+        Cli::Complete { no_delete } => complete(no_delete),
+    }
+}
+
+fn watch(
+    extension: &str,
+    command: &[String],
+    dryrun: bool,
+    clear_screen: bool,
+    quiet: bool,
+) -> Result<()> {
+    // INFO: Setup
+    let program = command
         .first()
         .ok_or_else(|| eyre!("Missing argument: COMMAND"))?;
-    let args = cli
-        .command
-        .get(1..)
-        .ok_or_else(|| eyre!("no program arg"))?;
+    let args = command.get(1..).ok_or_else(|| eyre!("no program arg"))?;
 
     //INFO: File Watcher
     let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
@@ -172,11 +197,23 @@ fn main() -> Result<()> {
         log(&"Monitoring...".white().bold());
         machine = machine.test(program, dryrun, quiet)?;
         blockforfile(&rx, &extension);
-        if cli.clear {
+        if clear_screen {
             clear();
         }
     }
 }
+
+fn complete(no_delete: bool) -> Result<()> {
+    log(&"Completing...".white().bold());
+    checkout_base_branch()?;
+    merge_tmp_branch()?;
+    if !no_delete {
+        delete_tmp_branch()?;
+    }
+    log(&"Completed - Ready for commit".white());
+    Ok(())
+}
+
 fn blockforfile(rx: &Receiver<Result<Event, notify::Error>>, extension: &str) {
     loop {
         match rx.recv_timeout(std::time::Duration::from_millis(100)) {
@@ -203,6 +240,7 @@ fn commit(msg: &str, dryrun: bool) -> Result<()> {
         return Ok(());
     }
     log(&"Autosaving!".green().bold());
+    switch_to_savepoint_branch()?;
     let mut command = Command::with_args("git", ["commit", "-am", msg]);
     command.log_command = false;
     if command.run().is_ok() {
@@ -212,6 +250,106 @@ fn commit(msg: &str, dryrun: bool) -> Result<()> {
         Err(eyre!("Git command error.")
             .with_suggestion(|| "Consider manually removing the `.checkpoint.error` file"))
     }
+}
+
+fn switch_to_savepoint_branch() -> Result<()> {
+    let current_branch_name = get_current_branch_name()?;
+    if !current_branch_name.ends_with(GIT_BRANCH_SUFFIX) {
+        let new_branch = get_savepoint_branch_name()?;
+        dbg!(&new_branch);
+        checkout_branch(&new_branch, true)?;
+    }
+    Ok(())
+}
+
+fn get_savepoint_branch_name() -> Result<String> {
+    let branch = get_current_branch_name()?;
+    if branch.ends_with(GIT_BRANCH_SUFFIX) {
+        Ok(branch)
+    } else {
+        Ok(branch + GIT_BRANCH_SUFFIX)
+    }
+}
+
+fn get_current_branch_name() -> Result<String> {
+    let mut command = Command::with_args("git", ["branch", "--show-current"]);
+    command.log_command = false;
+    command.capture = true;
+    if let Ok(output) = command.run()
+        && output.status.success()
+        && let Ok(output) = String::from_utf8(output.stdout)
+    {
+        let output = output.trim();
+        Ok(output.into())
+    } else {
+        log(&"Fatal error!".red().bold());
+        Err(eyre!("Git branch error.")
+            .with_suggestion(|| "Does the current branch consist of valid UTF characters?"))
+    }
+}
+
+fn checkout_base_branch() -> Result<()> {
+    let current_name = get_current_branch_name()?;
+    if let Some(base_name) = current_name.strip_suffix(GIT_BRANCH_SUFFIX) {
+        checkout_branch(base_name, false)?;
+    }
+
+    Ok(())
+}
+
+fn checkout_branch(branch_name: &str, create: bool) -> Result<()> {
+    let mut command = Command::with_args("git", ["switch"]);
+    if create {
+        command.add_arg("-c");
+    }
+    command.add_arg(branch_name);
+    command.log_command = false;
+    let result = command.run();
+    if result.is_err() {
+        log(&"Fatal error!".red().bold());
+        Err(eyre!("Git branch switch or create error."))?;
+    } else if let Ok(output) = result
+        && !output.status.success()
+    {
+        log(&"Fatal error!".red().bold());
+        Err(eyre!("Git branch switch or create error."))?;
+    }
+    Ok(())
+}
+
+fn merge_tmp_branch() -> Result<()> {
+    let tmp_branch = get_savepoint_branch_name()?;
+    let mut command = Command::with_args("git", ["merge", "--squash", &tmp_branch]);
+    command.log_command = false;
+    let result = command.run();
+    if result.is_err() {
+        log(&"Fatal merge error!".red().bold());
+        Err(eyre!("Git merge error."))?;
+    } else if let Ok(output) = result
+        && !output.status.success()
+    {
+        log(&"Fatal merge error!".red().bold());
+        Err(eyre!("Git merge error."))?;
+    }
+
+    Ok(())
+}
+
+fn delete_tmp_branch() -> Result<()> {
+    let tmp_branch = get_savepoint_branch_name()?;
+    let mut command = Command::with_args("git", ["branch", "-D", &tmp_branch]);
+    let result = command.run();
+    if result.is_err() {
+        log(&"Fatal branch-delete error!".red().bold());
+        Err(eyre!("Git branch-delete error."))?;
+    } else if let Ok(output) = result
+        && !output.status.success()
+    {
+        log(&"Fatal branch-delete error!".red().bold());
+        Err(eyre!("Git branch-delete error."))?;
+    }
+
+    Ok(())
 }
 
 fn create_errfile() -> Result<()> {
